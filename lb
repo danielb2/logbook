@@ -1,0 +1,1910 @@
+#!/usr/bin/env ruby
+
+require 'sqlite3'
+require 'securerandom'
+require 'time'
+require 'date'
+require 'yaml'
+require 'tempfile'
+require 'tmpdir'
+require 'stringio'
+require 'fileutils'
+require 'thor'
+require 'net/http'
+require 'json'
+require 'uri'
+require 'colorize'
+require 'set'
+
+# Disable colorization if not outputting to a TTY (for piping)
+String.disable_colorization = true unless STDOUT.tty?
+PRG = File.basename $PROGRAM_NAME
+
+# In-process test runner for exercising the CLI without spawning a subprocess.
+class TestRunner
+  attr_reader :cli, :stdout_io, :stderr_io, :dir
+
+  def initialize
+    @old_env_dir = ENV['LB_DATA_DIR']
+    @old_xdg_config = ENV['XDG_CONFIG_HOME']
+    
+    @dir = Dir.mktmpdir("lb_test")
+    ENV['LB_DATA_DIR'] = @dir
+    ENV['XDG_CONFIG_HOME'] = @dir
+    ENV['EDITOR'] = 'true' # Non-interactive for tests
+
+    @old_stdout = $stdout
+    @old_stderr = $stderr
+    @stdout_io = StringIO.new
+    @stderr_io = StringIO.new
+    $stdout = @stdout_io
+    $stderr = @stderr_io
+
+    @cli = CLI.new
+    String.disable_colorization = false # Enable for tests to verify highlighting
+  end
+
+  def db
+    @cli.instance_variable_get(:@db)
+  end
+
+  def run_cmd(argv)
+    # Accept either array or single string
+    args = argv.is_a?(Array) ? argv : argv.to_s.split(' ')
+    begin
+      CLI.start(args)
+    ensure
+      flush_output
+    end
+  end
+
+  def run_add(tags, *value_parts)
+    # Use the in-memory CLI instance for adding entries to ensure the output
+    # appears on the captured stdout reliably.
+    @cli.add(tags, *value_parts)
+    flush_output
+  end
+
+  def prepare_yaml(target)
+    @cli.send(:prepare_yaml_edit_data_for_target, target)
+  end
+
+  def apply_yaml(initial, newd)
+    @cli.send(:apply_yaml_changes, initial, newd)
+    flush_output
+  end
+
+  def flush_output
+    @stdout_io.rewind
+    @stderr_io.rewind
+    @last_out = @stdout_io.read
+    @last_err = @stderr_io.read
+    @stdout_io.truncate(0); @stdout_io.rewind
+    @stderr_io.truncate(0); @stderr_io.rewind
+  end
+
+  def last_stdout; @last_out || ""; end
+  def last_stderr; @last_err || ""; end
+
+  def close
+    $stdout = @old_stdout
+    $stderr = @old_stderr
+    ENV['LB_DATA_DIR'] = @old_env_dir
+    ENV['XDG_CONFIG_HOME'] = @old_xdg_config
+    db.close rescue nil
+    FileUtils.remove_entry(@dir) rescue nil
+  end
+end
+
+# Test suite that drives the CLI in-process using Minitest::Spec.
+module TestSuite
+  require 'minitest'
+  require 'minitest/spec'
+
+  def self.strip_ansi(str)
+    str.gsub(/\e\[(\d+;?)*m/, "")
+  end
+
+  describe "LB CLI" do
+    let(:runner) { TestRunner.new }
+    after { runner.close }
+
+    describe "lb add" do
+      it "adds a new entry with multiple tags" do
+        runner.run_add("work,urgent", "Fix the server")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert out.include?("Added entry to 'work,urgent'"), "Success message missing"
+        assert out.include?("Created:"), "Creation timestamp missing from output"
+        uuid = out[/ID:\s*([0-9a-f]{6})/, 1]
+        assert uuid, "Could not parse UUID from: #{out}"
+        
+        runner.run_cmd("ls work")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Fix the server"
+      end
+
+      it "tags an existing entry post-fact (UUID recognition)" do
+        runner.run_add("t1", "original content")
+        uuid = TestSuite.strip_ansi(runner.last_stdout)[/ID:\s*([0-9a-f]{6})/, 1]
+        
+        runner.run_cmd("add #{uuid} t2,t3")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Added tags 't2,t3' to entry '#{uuid}'"
+        
+        runner.run_cmd("ls -vv #{uuid}")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "t1"
+        assert_includes out, "t2"
+        assert_includes out, "t3"
+      end
+
+      it "honors the --date flag when adding entries" do
+        custom_date = "2025-12-25 10:00:00"
+        runner.run_cmd(["add", "dated_tag", "dated content", "--date", custom_date])
+        runner.run_cmd("log 2025-12-25")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "dated content"
+      end
+    end
+
+    describe "lb log" do
+      it "lists entries chronologically using 'log'" do
+        runner.run_add("log_test", "log entry")
+        runner.run_cmd("log 2026")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "log entry"
+      end
+
+      it "supports index and range selection in log (e.g., log[-1], log[-3..-1])" do
+        runner.run_cmd(["add", "range_test", "entry 1", "--date", "2026-01-01 10:00:00"])
+        runner.run_cmd(["add", "range_test", "entry 2", "--date", "2026-01-01 10:01:00"])
+        runner.run_cmd(["add", "range_test", "entry 3", "--date", "2026-01-01 10:02:00"])
+
+        # Test single index
+        runner.run_cmd("log [-1]")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "entry 3"
+        refute_includes out, "entry 2"
+
+        # Test range
+        runner.run_cmd("log [-2..-1]")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "entry 2"
+        assert_includes out, "entry 3"
+        refute_includes out, "entry 1"
+      end
+
+      it "supports date shortcuts in log (today, yesterday, week, etc.)" do
+        runner.run_add("shortcut_test", "today entry")
+        runner.run_cmd("log today")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "today entry"
+        
+        runner.run_cmd("log week")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "today entry"
+
+        yesterday = (Date.today - 1).to_s
+        runner.run_cmd(["add", "shortcut_test", "yesterday entry", "--date", yesterday])
+        runner.run_cmd("log yesterday")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "yesterday entry"
+
+        one_year_ago_date = (Date.today << 12).to_s
+        runner.run_cmd(["add", "shortcut_test", "one year ago entry", "--date", one_year_ago_date])
+        runner.run_cmd("log 1yearago")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "one year ago entry"
+      end
+
+      it "excludes entries with specific tags in log" do
+        runner.run_add("keep_me", "content to keep")
+        runner.run_add("hide_me", "content to hide")
+        
+        runner.run_cmd("log")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "content to keep"
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "content to hide"
+        
+        runner.run_cmd("log -x hide_me")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "content to keep"
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        refute out.include?("content to hide")
+      end
+
+      it "excludes entries using glob patterns in log" do
+        runner.run_add("work", "work entry")
+        runner.run_add("test.log", "log entry 1")
+        runner.run_add("other.LOG", "log entry 2")
+        
+        runner.run_cmd("log -x *.log")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "work entry"
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        refute out.include?("log entry 1")
+        refute out.include?("log entry 2")
+      end
+    end
+
+    describe "lb ls" do
+      it "lists all tags when no target is given" do
+        runner.run_add("tag1", "content")
+        runner.run_add("tag2", "content")
+        runner.run_cmd("ls")
+        out = runner.last_stdout
+        assert_includes out, "tag1"
+        assert_includes out, "tag2"
+      end
+
+      it "lists entries for a specific tag" do
+        runner.run_add("list_test", "find me")
+        runner.run_cmd("ls list_test")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "find me"
+      end
+
+      it "supports index and range selection for tags (e.g., tag[-1], tag[-3..-1])" do
+        runner.run_cmd(["add", "ls_range", "first", "--date", "2026-01-01 10:00:00"])
+        runner.run_cmd(["add", "ls_range", "second", "--date", "2026-01-01 10:01:00"])
+        runner.run_cmd(["add", "ls_range", "third", "--date", "2026-01-01 10:02:00"])
+
+        # Test single index
+        runner.run_cmd("ls ls_range[-1]")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "third"
+        refute_includes out, "second"
+
+        # Test range
+        runner.run_cmd("ls ls_range[-2..-1]")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "second"
+        assert_includes out, "third"
+        refute_includes out, "first"
+      end
+    end
+
+    describe "lb search" do
+      it "searches for text using 'search'" do
+        runner.run_add("search_test", "findme")
+        runner.run_cmd("search findme")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "findme"
+        assert runner.last_stdout.include?("\e[1;31;43mfindme")
+      end
+
+      it "aliases 'grep' to 'search'" do
+        runner.run_add("grep_test", "grep_me")
+        runner.run_cmd("grep grep_me")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "grep_me"
+        assert runner.last_stdout.include?("\e[1;31;43mgrep_me")
+      end
+    end
+
+    describe "lb mv" do
+      it "renames a tag using 'mv'" do
+        runner.run_add("old_name", "some data")
+        runner.run_cmd("mv old_name new_name")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Renamed tag 'old_name' to 'new_name'"
+      end
+    end
+
+    describe "lb rm" do
+      it "performs an orphan sweep when a tag is removed" do
+        runner.run_add("temp_tag", "transient entry")
+        runner.run_cmd("rm temp_tag")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Deleted tag 'temp_tag'"
+        
+        runner.run_cmd("search transient")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "No results found"
+      end
+
+      it "removes specific tags from a UUID without deleting entry" do
+        runner.run_add("keep,drop", "survivor")
+        uuid = TestSuite.strip_ansi(runner.last_stdout)[/ID:\s*([0-9a-f]{6})/, 1]
+        
+        runner.run_cmd("rm #{uuid} drop")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Removed tags 'drop'"
+      end
+
+      it "supports index and range selection (e.g., log[-1], tag[-3..-1])" do
+        runner.run_cmd(["add", "rm_range", "first", "--date", "2026-01-01 10:00:00"])
+        runner.run_cmd(["add", "rm_range", "second", "--date", "2026-01-01 10:01:00"])
+        runner.run_cmd(["add", "rm_range", "third", "--date", "2026-01-01 10:02:00"])
+
+        # Test single index removal
+        runner.run_cmd("rm rm_range[-1]")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Deleted entry"
+        
+        runner.run_cmd("ls rm_range")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "first"
+        assert_includes out, "second"
+        refute_includes out, "third"
+
+        # Test range removal
+        runner.run_cmd("rm log[-2..-1]")
+        runner.run_cmd("log")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "No entries found"
+      end
+    end
+
+    describe "lb edit" do
+      it "updates content and tags via YAML edit" do
+        runner.run_add("edit_test", "content v1")
+        uuid = TestSuite.strip_ansi(runner.last_stdout)[/ID:\s*([0-9a-f]{6})/, 1]
+        
+        res = runner.prepare_yaml(uuid)
+        assert res
+        init = res[0]
+        newd = Marshal.load(Marshal.dump(init))
+        newd[0]['content'] = 'content v2'
+        newd[0]['tags'] = ['mod_tag']
+        
+        runner.apply_yaml(init, newd)
+        runner.run_cmd("ls mod_tag")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "content v2"
+      end
+
+      it "allows manual timestamp overrides in YAML" do
+        runner.run_add("time_test", "entry 1")
+        uuid = TestSuite.strip_ansi(runner.last_stdout)[/ID:\s*([0-9a-f]{6})/, 1]
+        
+        res = runner.prepare_yaml(uuid)
+        init = res[0]
+        newd = Marshal.load(Marshal.dump(init))
+        newd[0]['created_at'] = '2020-01-01 12:00:00'
+        
+        runner.apply_yaml(init, newd)
+        runner.run_cmd("log 2020-01-01")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "entry 1"
+      end
+
+      it "edits an entry's content via 'edit'" do
+        runner.run_add("edit_test", "original content")
+        uuid = TestSuite.strip_ansi(runner.last_stdout)[/ID:\s*([0-9a-f]{6})/, 1]
+        
+        old_editor = ENV['EDITOR']
+        ENV['EDITOR'] = "ruby -e 'File.write(ARGV[0], \"updated content\")'"
+        begin
+          runner.run_cmd("edit #{uuid}")
+        ensure
+          ENV['EDITOR'] = old_editor
+        end
+        
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Updated entry '#{uuid}'"
+        runner.run_cmd("ls #{uuid}")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "updated content"
+      end
+
+      it "edits a tag stack via 'edit -y'" do
+        runner.run_add("stack_test", "entry 1")
+        runner.run_add("stack_test", "entry 2")
+        
+        old_editor = ENV['EDITOR']
+        ENV['EDITOR'] = "ruby -e 'require \"yaml\"; data = YAML.load_file(ARGV[0]); data[0][\"content\"] = \"modified 1\"; data[1][\"content\"] = \"modified 2\"; File.write(ARGV[0], data.to_yaml)'"
+        begin
+          runner.run_cmd("edit stack_test -y")
+        ensure
+          ENV['EDITOR'] = old_editor
+        end
+        
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Updated stack 'stack_test'"
+        runner.run_cmd("ls stack_test")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "modified 1"
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "modified 2"
+      end
+    end
+
+    describe "lb info" do
+      it "displays database info using 'info'" do
+        runner.run_cmd("info")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "LogBook Version"
+        assert_includes out, "Statistics"
+      end
+    end
+
+    describe "lb cal" do
+      it "renders a calendar grid using 'cal'" do
+        runner.run_cmd("cal")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Su Mo Tu We Th Fr Sa"
+      end
+
+      it "renders a full year 3x4 grid using 'cal -y'" do
+        runner.run_cmd("cal -y")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        # Check for year title
+        assert_includes out, Date.today.year.to_s
+        # Check for multiple month titles
+        assert_includes out, "January"
+        assert_includes out, "June"
+        assert_includes out, "December"
+        # Check for the 3-column structure by looking for adjacent month headers
+        assert_includes out, "January               February               March"
+      end
+    end
+
+    describe "lb flashback" do
+      it "shows entries from previous years on the same day using 'flashback'" do
+        one_year_ago = (Date.today << 12).to_s
+        runner.run_cmd(["add", "past_tag", "memory from the past", "--date", one_year_ago])
+        
+        runner.run_cmd("flashback")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "memory from the past"
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "1 Year Ago"
+      end
+    end
+
+    describe "lb bkup" do
+      it "creates a compressed backup using 'bkup'" do
+        runner.run_cmd("bkup")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "Backup created"
+        backups = Dir.glob(File.join(runner.dir, "logbook_*.sqlite3.gz"))
+        assert backups.any?
+      end
+
+      it "performs smart auto-backup and saves missing defaults" do
+        config_path = runner.cli.instance_variable_get(:@config_file)
+        config = YAML.load_file(config_path)
+        config.delete("backup_auto")
+        config.delete("backup_auto_interval")
+        File.write(config_path, config.to_yaml)
+        
+        runner.cli.send(:load_config)
+        new_config = YAML.load_file(config_path)
+        assert new_config.key?("backup_auto")
+        assert_equal 24, new_config["backup_auto_interval"]
+
+        config["backup_auto"] = true
+        config["backup_auto_interval"] = 0
+        File.write(config_path, config.to_yaml)
+        runner.cli.send(:load_config)
+
+        runner.run_cmd("add auto_bkup trigger_backup")
+        backups = Dir.glob(File.join(runner.dir, "logbook_*.sqlite3.gz"))
+        assert backups.any?
+      end
+    end
+
+    describe "lb init" do
+      it "generates fish completions using 'init fish'" do
+        runner.run_cmd("init fish")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "function __fish_#{PRG}_tags"
+      end
+    end
+
+    describe "Global Configuration" do
+      it "respects 'global_exclude' from the config file" do
+        # 1. Add entries
+        runner.run_add("keep", "visible")
+        runner.run_add("hidden", "should not see")
+        
+        # 2. Verify both visible by default
+        runner.run_cmd("log")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "visible"
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "should not see"
+        
+        # 3. Update config with global exclude
+        config_path = runner.cli.instance_variable_get(:@config_file)
+        config = YAML.load_file(config_path)
+        config["global_exclude"] = ["hidden"]
+        File.write(config_path, config.to_yaml)
+        
+        # 4. Reload config and verify exclusion
+        runner.cli.send(:load_config)
+        runner.run_cmd("log")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "visible"
+        refute_includes out, "should not see"
+        
+        # 5. Verify direct 'ls' STILL WORKS for an explicitly named tag
+        runner.run_cmd("ls hidden")
+        assert_includes TestSuite.strip_ansi(runner.last_stdout), "should not see"
+
+        # 6. Verify '-a' bypasses the global filter
+        runner.run_cmd("log -a")
+        out = TestSuite.strip_ansi(runner.last_stdout)
+        assert_includes out, "visible"
+        assert_includes out, "should not see"
+      end
+
+      it "respects 'global_exclude' for the tag list in 'ls'" do
+        runner.run_add("visible_tag", "content")
+        runner.run_add("hidden_tag", "content")
+
+        config_path = runner.cli.instance_variable_get(:@config_file)
+        config = YAML.load_file(config_path)
+        config["global_exclude"] = ["hidden_tag"]
+        File.write(config_path, config.to_yaml)
+        runner.cli.send(:load_config)
+
+        # Hidden tag should not appear in 'ls'
+        runner.run_cmd("ls")
+        out = runner.last_stdout
+        assert_includes out, "visible_tag"
+        refute_includes out, "hidden_tag"
+
+        # Hidden tag SHOULD appear in 'ls -a'
+        runner.run_cmd("ls -a")
+        out = runner.last_stdout
+        assert_includes out, "visible_tag"
+        assert_includes out, "hidden_tag"
+      end
+    end
+  end
+end
+
+# Custom reporter for cleaner, grouped output
+class GroupedReporter < Minitest::AbstractReporter
+  attr_accessor :io, :failures, :assertions, :count, :start_time
+
+  def initialize(io = $stdout)
+    @io = io
+    @current_suite = nil
+    @failures = []
+    @assertions = 0
+    @count = 0
+    @start_time = nil
+  end
+
+  def start
+    @start_time = Minitest.clock_time
+    io.puts "\n#{PRG.bold} Test Suite".yellow
+    io.puts "===================="
+  end
+
+  def record(result)
+    @count += 1
+    @assertions += result.assertions
+    suite = result.klass
+    if suite != @current_suite
+      display_suite = suite.gsub(/^(TestSuite::)?LB CLI(::)?/, '').gsub('::', ' > ')
+      display_suite = "LB CLI" if display_suite.empty?
+      io.puts "\n#{display_suite.blue.bold}"
+      @current_suite = suite
+    end
+
+    name = result.name.gsub(/^test_\d+_/, '')
+    if result.passed?
+      io.puts "  #{name.ljust(60)} ✅".green
+    elsif result.skipped?
+      io.puts "  #{name.ljust(60)} ⚠️".yellow
+    else
+      io.puts "  #{name.ljust(60)} ❌".red
+      @failures << result
+    end
+  end
+
+  def report
+    total_time = Minitest.clock_time - @start_time
+    io.puts "\n--------------------"
+    
+    # Summary line
+    stats = "#{@count} tests, #{@assertions} assertions"
+    if failures.any?
+      io.puts "#{stats}, #{@failures.size} failures".red
+      @failures.each do |f|
+        io.puts "\n#{f.klass} > #{f.name}:".red
+        io.puts "  #{f.failures.first.message}"
+      end
+    else
+      io.puts "#{stats} passed!".green
+    end
+    io.puts "Finished in #{"%.6f" % total_time}s (#{"%.2f" % (@count / total_time)} tests/s)".colorize(mode: :dim)
+    io.puts ""
+  end
+
+  def passed?
+    @failures.empty?
+  end
+end
+
+class Init < Thor
+  def self.exit_on_failure?
+    true
+  end
+
+  desc "fish", "Generate fish completions"
+  def fish
+    say <<~FISH
+      function __fish_#{PRG}_tags
+          #{PRG} ls -s
+      end
+
+      function __fish_#{PRG}_targets
+          #{PRG} ls -s
+          #{PRG} ls -u
+      end
+
+      complete -c #{PRG} -e
+      complete -c #{PRG} -f
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "add" -d "Add an entry"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "ls" -d "List tags or entries"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "log" -d "List entries chronologically"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "search" -d "Search entries"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "grep" -d "Search entries (alias for search)"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "rm" -d "Remove an entry or tag"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "edit" -d "Edit an entry or tag's entries"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "info" -d "Show tool info"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "init" -d "Initialize configuration or completions"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "push" -d "Push to Joplin"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "bkup" -d "Backup database"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "cal" -d "Show calendar"
+      complete -c #{PRG} -n "__fish_use_subcommand" -a "flashback" -d "Show entries from this day in previous years"
+
+      complete -c #{PRG} -n "__fish_seen_subcommand_from init" -a "fish" -d "Generate fish completions"
+
+      complete -c #{PRG} -n "__fish_seen_subcommand_from ls" -s l -d "Long format"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from ls" -s v -d "Verbose (-v, -vv)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from ls" -s a -d "Include hidden/excluded entries"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from ls" -s s -d "Simple mode (raw tags)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from ls" -s u -d "Output UUIDs for completions"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from log" -a "today yesterday week month year last-week last-month" -d "Date shortcuts"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from log" -s l -d "Long format"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from log" -s v -d "Verbose (-v, -vv)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from log" -s a -d "Include hidden/excluded entries"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from search" -s l -d "Long format"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from search" -s v -d "Verbose (-v, -vv)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from search" -s a -d "Include hidden/excluded entries"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from grep" -s l -d "Long format"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from grep" -s v -d "Verbose (-v, -vv)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from grep" -s a -d "Include hidden/excluded entries"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from edit" -s y -d "YAML mode"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from cal" -s y -d "Year view"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from cal" -s i -d "Include tags"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from cal" -s x -d "Exclude tags"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from cal" -s a -d "Include hidden/excluded entries"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from flashback" -s l -d "Long format"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from flashback" -s v -d "Verbose (-v, -vv)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from flashback" -s x -d "Exclude tags"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from flashback" -s a -d "Include hidden/excluded entries"
+      
+      complete -c #{PRG} -n "__fish_seen_subcommand_from edit rm" -a "(__fish_#{PRG}_targets)"
+      complete -c #{PRG} -n "__fish_seen_subcommand_from add ls mv cal" -a "(__fish_#{PRG}_tags)"
+    FISH
+  end
+end
+
+class CLI < Thor
+  def self.exit_on_failure?
+    true
+  end
+
+  VERSION = "5.11.1"
+
+  desc "init SUBCOMMAND", "Initialize configuration or completions"
+  subcommand "init", Init
+
+  def self.help(shell, subcommand = false)
+    shell.say "LogBook Utility (v#{VERSION})".bold.yellow.underline
+    shell.say ""
+    shell.say "Usage:".yellow
+    shell.say "  lb ".cyan + "COMMAND ".green.bold + "[ARGS]"
+    shell.say ""
+    shell.say "Commands:".yellow
+
+    # Get commands and their descriptions
+    list = printable_commands(true, subcommand)
+    Thor::Util.thor_classes_in(self).each do |klass|
+      list += klass.printable_commands(false)
+    end
+    list.sort!
+
+    # Find the longest command for padding
+    max_len = list.map { |c| c[0].length }.max || 0
+
+    list.each do |command_full, description|
+      parts = command_full.split
+      prg = parts.shift
+      cmd = parts.shift
+      args_str = parts.join(' ')
+
+      # Colorize arguments surgically to ensure consistency
+      # 1. Brackets and ellipses to Dim (DO THIS FIRST to avoid matching ANSI sequences later)
+      colored_args = args_str.gsub(/(\[|\]|\.\.\.)/) { |m| m.colorize(:mode => :dim) }
+      # 2. Required/uppercase arguments to Yellow
+      colored_args.gsub!(/([A-Z_]{2,})/, "\\1".cyan.colorize(mode: :dim))
+
+      prg_part = prg.cyan
+      cmd_part = cmd.green.bold
+
+      # Build the uncolored and colored versions to ensure exact alignment
+      uncolored_base = "#{prg} #{cmd}"
+      uncolored_base += " #{args_str}" unless args_str.empty?
+
+      colored_base = "#{prg_part} #{cmd_part}"
+      colored_base += " #{colored_args}" unless args_str.empty?
+
+      padding = " " * (max_len - uncolored_base.length)
+
+      shell.say "  #{colored_base}#{padding}  #{"# #{description.gsub(/^#\s*/, '')}".colorize(:mode => :dim)}"
+    end
+    shell.say ""
+  end
+
+  def initialize(*args)
+    super
+    # Thor options are parsed after initialize in Thor::Base.
+    # However, we can call load_config here; but to ensure options are available
+    # for everything, we should be careful. Actually, load_config is called here.
+    load_config
+    init_storage
+  end
+
+  def self.start(given_args = ARGV, config = {})
+    # Store args for verbosity detection and other needs
+    Thread.current[:lb_args] = given_args
+    super
+  end
+
+  desc "add TAGS [VALUE]", "Add entry or add tags to existing UUID"
+  method_option :date, aliases: "-d", type: :string, desc: "Specify date/time for the entry (e.g., 'YYYY-MM-DD HH:MM')"
+  def add(target, *value_parts)
+    # UUIDs are 6 characters in this script
+    is_uuid = target.length == 6 && target =~ /^[a-f0-9]+$/
+    entry = is_uuid ? @db.get_first_row("SELECT * FROM entries WHERE uuid = ?", [target]) : nil
+
+    if entry
+      # Post-fact tagging: tags are in value_parts
+      tags = value_parts.join(',').split(',')
+      @db.transaction do
+        tags.each { |t| @db.execute("INSERT OR IGNORE INTO entry_tags (entry_uuid, tag_name) VALUES (?, ?)", [target, t]) }
+      end
+      say "Added tags '#{tags.join(',').blue}' to entry '#{target.green}'."
+    else
+      # New entry
+      tags = target.split(',')
+      value = value_parts.join(' ')
+
+      if value.empty?
+        if STDIN.tty?
+          value = edit_in_tempfile
+          return say "Empty entry, nothing added.".yellow if value.empty?
+        else
+          value = STDIN.read.strip
+        end
+      end
+
+      return say "Error:".red + " Value is required." if value.nil? || value.empty?
+
+      uuid = SecureRandom.hex(3)
+      begin
+        now = options[:date] ? Time.parse(options[:date]).to_i : Time.now.to_i
+      rescue ArgumentError => e
+        return say "Error:".red + " Invalid date format: #{options[:date]}"
+      end
+
+      @db.transaction do
+        @db.execute("INSERT INTO entries (uuid, content, created_at, updated_at) VALUES (?, ?, ?, ?)", [uuid, value, now, nil])
+        tags.each { |t| @db.execute("INSERT INTO entry_tags (entry_uuid, tag_name) VALUES (?, ?)", [uuid, t]) }
+      end
+
+      say "Added entry to '#{tags.join(',').blue}':"
+      say "  ID:      #{uuid.green}"
+      say "  Created: #{Time.at(now).strftime('%Y-%m-%d %H:%M:%S').cyan}"
+      say "  Value:   #{value.yellow}"
+    end
+    auto_bkup_if_needed
+  end
+
+  desc "push", "Push entries to Joplin (Snapshot mode)"
+  method_option :format, aliases: "-f", type: :string, desc: "Output format(s), e.g., tag, date, or tag+date"
+  method_option :exclude, aliases: "-x", type: :string, desc: "Comma-separated tags to exclude from export"
+  method_option :verbose, aliases: "-v", type: :boolean, desc: "Show more info on errors"
+  method_option :long, aliases: "-l", type: :boolean, desc: "Alias for -v"
+  def push
+    format_str = options[:format] || @push_format || "tag"
+    formats = format_str.split('+').map(&:strip).uniq
+
+    # Merge CLI exclude (-x) with config push_exclude
+    cli_exclude = options[:exclude] ? options[:exclude].split(',').map(&:strip).reject(&:empty?) : []
+    exclude_list = (@push_exclude_list || []) + cli_exclude
+    exclude_list.uniq!
+
+    say "Creating new snapshot in Joplin using '#{formats.join(' & ')}' format(s)..."
+
+    begin
+      joplin = JoplinClient.new
+      notebook_name = "LogBook (#{Time.now.strftime('%Y-%m-%d %H:%M')})"
+      root_id = joplin.create_notebook(notebook_name)
+
+      formats.each do |f|
+        case f
+        when "tag"
+          push_by_tag(joplin, root_id, exclude_list)
+        when "date"
+          push_by_date(joplin, root_id, exclude_list)
+        else
+          say "Warning: Unknown format '#{f}'".yellow
+        end
+      end
+
+      say "Snapshot '#{notebook_name}' created successfully.".green
+    rescue Errno::ECONNREFUSED, SocketError => e
+      say "Error:".red + " Could not connect to Joplin. Is it running on port 41184?"
+      say "Details: #{e.message}".colorize(mode: :dim) if determine_verbosity > 0
+    rescue => e
+      say "Error pushing to Joplin:".yellow + " #{e.message}"
+      $stderr.puts e.backtrace if determine_verbosity > 1
+    end
+  end
+
+  desc "ls [TAG_OR_UUID]", "List tags or entries"
+  method_option :verbose, aliases: "-v", type: :boolean, desc: "Show timestamps (-vv for more info)"
+  method_option :long, aliases: "-l", type: :boolean, desc: "Alias for -v"
+  method_option :all, aliases: "-a", type: :boolean, desc: "Include hidden/excluded entries"
+  method_option :exclude, aliases: "-x", type: :string, desc: "Exclude entries with these tags"
+  method_option :simple, aliases: "-s", type: :boolean, desc: "Output raw tags for scripts/completions"
+  method_option :uuids, aliases: "-u", type: :boolean, desc: "Output UUIDs with descriptions for completions"
+  def ls(target = nil)
+    verbosity = determine_verbosity
+    exclude_list = options[:exclude] ? options[:exclude].split(',').map(&:strip) : []
+
+    if options[:uuids]
+      list_all_uuids(options[:all])
+      return
+    end
+
+    if target.nil?
+      list_all_tags(options[:long], options[:all], options[:simple])
+    else
+      # Parse key[index] syntax
+      index_part = nil
+      if target =~ /^(.+?)\[(.+?)\]$/
+        target = $1
+        index_part = $2
+      end
+
+      if target == 'log'
+        list_chronological(verbosity, index_part, nil, '%Y-%m-%d', exclude_list, include_hidden: options[:all])
+      else
+        list_target(target, verbosity, index_part, exclude_list, options[:all])
+      end
+    end
+  end
+
+  desc "log [DATE] [SLICE]", "Show log (shortcuts: today, yesterday, week, month, year, last-week, last-month, 7days, 1yearago)\nfor 7days, the 7 can be replaced by any integer"
+  method_option :verbose, aliases: "-v", type: :boolean, desc: "Show more info (-vv for IDs/updates)"
+  method_option :long, aliases: "-l", type: :boolean, desc: "Alias for -v"
+  method_option :all, aliases: "-a", type: :boolean, desc: "Include hidden/excluded entries"
+  method_option :exclude, aliases: "-x", type: :string, desc: "Exclude entries with these tags"
+  def log(arg1 = nil, arg2 = nil)
+    verbosity = determine_verbosity
+    date_arg = nil
+    slice_arg = nil
+    
+    # Identify which argument is the date/shortcut
+    [arg1, arg2].each do |arg|
+      next if arg.nil?
+      if arg =~ /^\d{4}(-\d{2})?(-\d{2})?$/ || 
+         arg =~ /^(today|yesterday|week|month|year|last-week|last-month|\d+days)$/ ||
+         arg =~ /^(\d+)(day|week|month|year)s?ago$/
+        date_arg = arg
+      else
+        slice_arg = arg
+      end
+    end
+
+    # Determine range or date filter
+    range = nil
+    format = '%Y-%m-%d'
+    
+    if date_arg
+      case date_arg
+      when 'today'
+        s = Date.today.to_time.to_i
+        range = [s, s + 86400 - 1]
+        date_arg = nil
+      when 'yesterday'
+        s = (Date.today - 1).to_time.to_i
+        range = [s, s + 86400 - 1]
+        date_arg = nil
+      when 'week'
+        range = [(Date.today - 6).to_time.to_i, Time.now.to_i]
+        date_arg = nil
+      when 'last-week'
+        s = (Date.today - 13).to_time.to_i
+        e = (Date.today - 7).to_time.to_i + 86400 - 1
+        range = [s, e]
+        date_arg = nil
+      when 'month'
+        s = Date.new(Date.today.year, Date.today.month, 1).to_time.to_i
+        nxt = Date.today.next_month
+        e = Date.new(nxt.year, nxt.month, 1).to_time.to_i - 1
+        range = [s, e]
+        date_arg = nil
+      when 'last-month'
+        last = Date.today.prev_month
+        s = Date.new(last.year, last.month, 1).to_time.to_i
+        e = Date.new(Date.today.year, Date.today.month, 1).to_time.to_i - 1
+        range = [s, e]
+        date_arg = nil
+      when 'year'
+        s = Date.new(Date.today.year, 1, 1).to_time.to_i
+        e = Date.new(Date.today.year + 1, 1, 1).to_time.to_i - 1
+        range = [s, e]
+        date_arg = nil
+      when /^(\d+)days$/
+        days = $1.to_i
+        range = [(Date.today - (days - 1)).to_time.to_i, Time.now.to_i]
+        date_arg = nil
+      when /^(\d+)(day|week|month|year)s?ago$/
+        n = $1.to_i
+        unit = $2
+        d = case unit
+            when 'day'   then Date.today - n
+            when 'week'  then Date.today - (n * 7)
+            when 'month' then Date.today << n
+            when 'year'  then Date.today << (n * 12)
+            end
+        s = d.to_time.to_i
+        range = [s, s + 86400 - 1]
+        date_arg = nil
+      when /^\d{4}-\d{2}$/
+        format = '%Y-%m'
+      when /^\d{4}$/
+        format = '%Y'
+      end
+    end
+
+    # Strip brackets if passed
+    slice_arg = $1 if slice_arg =~ /^\[(.+)\]$/
+
+    exclude_list = options[:exclude] ? options[:exclude].split(',').map(&:strip) : []
+    list_chronological(verbosity, slice_arg, date_arg, format, exclude_list, range: range, include_hidden: options[:all])
+  end
+
+  desc "search QUERY", "Search entries for text"
+  method_option :verbose, aliases: "-v", type: :boolean, desc: "Show more info (-vv for IDs/updates)"
+  method_option :long, aliases: "-l", type: :boolean, desc: "Alias for -v"
+  method_option :all, aliases: "-a", type: :boolean, desc: "Include hidden/excluded entries"
+  def search(*query_parts)
+    query = query_parts.join(' ')
+    return say "Error:".yellow + " Search query is required." if query.empty?
+
+    verbosity = determine_verbosity
+    results = fetch_entries(query: query, include_hidden: options[:all])
+
+    if results.empty?
+      say "No results found for '#{query.cyan}'."
+    else
+      say "Search results for '#{query}':".bold
+      results.each { |e| display_entry(e, verbosity, true, highlight: query) }
+    end
+  end
+  map "grep" => :search
+
+  desc "rm TARGET [TARGETS...]", "Remove an entry, tag, or specific tags from a UUID\nSupports index/range selection (e.g., log[-1], tag[-3..-1])"
+  def rm(target, *other_targets)
+    # Check if target is a UUID
+    is_uuid = target.length == 6 && target =~ /^[a-f0-9]+$/
+
+    # If the first argument is a UUID and there are other targets, check if they are tags to remove
+    if is_uuid && !other_targets.empty?
+      tags = other_targets.join(',').split(',')
+      @db.transaction do
+        tags.each do |t|
+          @db.execute("DELETE FROM entry_tags WHERE entry_uuid = ? AND tag_name = ?", [target, t])
+        end
+        delete_orphaned_entries
+      end
+      say "Removed tags '#{tags.join(',').blue}' from entry '#{target.green}'."
+      auto_bkup_if_needed
+      return
+    end
+
+    # Handle index/range syntax: key[index]
+    targets = [target] + other_targets
+    resolved_uuids = []
+    tags_to_delete = []
+
+    targets.each do |t|
+      if t =~ /^(.+?)\[(.+?)\]$/
+        key = $1
+        index_part = $2
+        
+        entries = if key == 'log'
+                    fetch_entries(include_hidden: true)
+                  else
+                    fetch_entries(tag: key, include_hidden: true)
+                  end
+        
+        sliced = apply_slice(entries, index_part)
+        resolved_uuids += sliced.map { |e| e['uuid'] }
+      else
+        # Standard target: could be a UUID or a tag
+        if t.length == 6 && t =~ /^[a-f0-9]+$/
+          resolved_uuids << t
+        else
+          # Assume it's a tag name for now; we'll verify it in the transaction
+          tags_to_delete << t
+        end
+      end
+    end
+
+    @db.transaction do
+      # Delete entries by UUID
+      resolved_uuids.uniq.each do |uuid|
+        exists = @db.get_first_value("SELECT 1 FROM entries WHERE uuid = ?", [uuid])
+        if exists
+          @db.execute("DELETE FROM entries WHERE uuid = ?", [uuid])
+          say "Deleted entry '#{uuid.green}'."
+        else
+          say "Entry '#{uuid.cyan}' not found."
+        end
+      end
+
+      # Delete whole tags
+      tags_to_delete.uniq.each do |tag|
+        is_tag = @db.get_first_value("SELECT 1 FROM entry_tags WHERE tag_name = ?", [tag])
+        if is_tag
+          @db.execute("DELETE FROM entry_tags WHERE tag_name = ?", [tag])
+          say "Deleted tag '#{tag.blue}'."
+        else
+          # If it wasn't a tag, maybe it was a UUID that didn't match the 6-char hex pattern?
+          # Or just a non-existent tag.
+          say "Tag '#{tag.cyan}' not found."
+        end
+      end
+
+      delete_orphaned_entries
+    end
+    auto_bkup_if_needed
+  end
+
+  desc "edit TARGET", "Edit an entry or tag stack"
+  method_option :yaml, aliases: "-y", type: :boolean, desc: "Edit entry and tags using YAML"
+  def edit(target)
+    # YAML mode delegates to a common preparer that builds either a single-entry
+    # payload or a tag stack payload, reducing duplicate query logic.
+    if options[:yaml]
+      result = prepare_yaml_edit_data_for_target(target)
+      if result
+        data, msg = result
+        perform_yaml_edit(data, msg)
+        return
+      end
+    end
+
+    entry = @db.get_first_row("SELECT * FROM entries WHERE uuid = ?", [target])
+    if entry
+      edit_single_entry(entry)
+    else
+      is_tag = @db.get_first_value("SELECT 1 FROM entry_tags WHERE tag_name = ?", [target])
+      if is_tag
+        edit_tag_stack(target)
+      else
+        say "Entry or tag '#{target.cyan}' not found."
+      end
+    end
+  end
+
+  desc "mv OLD_TAG NEW_TAG", "Rename a tag"
+  def mv(old_tag, new_tag)
+    exists = @db.get_first_value("SELECT 1 FROM entry_tags WHERE tag_name = ?", [old_tag])
+    unless exists
+      say "Tag '#{old_tag.cyan}' not found."
+      return
+    end
+
+    begin
+      @db.execute("UPDATE entry_tags SET tag_name = ? WHERE tag_name = ?", [new_tag, old_tag])
+      say "Renamed tag '#{old_tag.blue}' to '#{new_tag.green}'."
+      auto_bkup_if_needed
+    rescue SQLite3::ConstraintException
+      say "Error:".red + " Primary key conflict. Some entries may already have tag '#{new_tag.cyan}'."
+    end
+  end
+
+  desc "info", "Show database info"
+  def info
+    say "LogBook Version: ".cyan + " #{VERSION}".green
+    say "Config File:     ".cyan + " #{@config_file}".green
+    say "Data Directory:  ".cyan + " #{@data_dir}".green
+    say "Backend:         ".cyan + " SQLite3 (#{@db_file})".green
+
+    count = @db.get_first_value("SELECT COUNT(*) FROM entries")
+    tags = @db.get_first_value("SELECT count(DISTINCT tag_name) FROM entry_tags")
+    say "Statistics:      ".cyan + " #{count}".white +
+      " entries, ".green + "#{tags}".white + " tags".green
+
+    backups = Dir.glob(File.join(@data_dir, 'logbook_*.sqlite3.gz'))
+    # parse epoch from filenames like: logbook_<epoch>.sqlite3.gz
+    epoch_files = backups.map do |f|
+      fn = File.basename(f)
+      if md = fn.match(/^logbook_(\d+)\.sqlite3\.gz$/)
+        [f, md[1].to_i]
+      end
+    end.compact.sort_by { |_, epoch| -epoch }
+
+    if epoch_files.any?
+      say "Backups:         ".cyan + " #{epoch_files.size} files".green
+      epoch_files.each do |f, epoch|
+        ts = Time.at(epoch)
+        age = time_ago(ts)
+        # show timestamp (local) and relative age; timestamp in cyan, age in yellow
+        say "  #{ts.strftime('%Y-%m-%d %H:%M:%S') }".cyan + "  " + "(#{age})".yellow
+      end
+    else
+      say "Backups:         ".cyan + " none".yellow
+    end
+    say "\n"
+  end
+
+  desc "cal [DATE]", "Show calendar"
+  method_option :year, aliases: "-y", type: :boolean, desc: "Show full year calendar"
+  method_option :include, aliases: "-i", type: :string, desc: "Filter by tags (comma-separated)"
+  method_option :exclude, aliases: "-x", type: :string, desc: "Exclude entries with these tags"
+  method_option :all, aliases: "-a", type: :boolean, desc: "Include hidden/excluded entries"
+  def cal(date_str = nil)
+    include_tags = options[:include] ? options[:include].split(',').map(&:strip) : []
+    exclude_tags = options[:exclude] ? options[:exclude].split(',').map(&:strip) : []
+
+    entries = fetch_entries(exclude: exclude_tags, include_hidden: options[:all])
+
+    if include_tags.any?
+      entries = entries.select { |e| tag_matches_any?(e['tags'], include_tags) }
+    end
+
+    dates = entries.map { |e| Time.at(e['created_at']).strftime('%Y-%m-%d') }.to_set
+
+    # 2. Parse date
+    target = nil
+    if options[:year]
+      target = Date.today
+      date_str = target.year.to_s
+    else
+      begin
+        target = date_str ? Date.parse(date_str) : Date.today
+      rescue Date::Error
+        if date_str =~ /^\d{4}-\d{2}$/
+          target = Date.strptime(date_str, '%Y-%m')
+        elsif date_str && date_str.length == 4
+          target = Date.new(date_str.to_i, 1, 1)
+        else
+          target = Date.today
+        end
+      end
+    end
+
+    # 4. Grid generation
+    if (date_str && date_str.length == 4) || options[:year]
+      say "#{target.year}".center(66).bold
+      months = (1..12).map { |m| get_month_data(Date.new(target.year, m, 1), dates) }
+
+      # Print 3 columns
+      months.each_slice(3) do |slice|
+        # Print titles
+        slice.each { |m| print m[:title].center(22) }
+        say ""
+        slice.each { |_| print "Su Mo Tu We Th Fr Sa  ".colorize(mode: :dim) }
+        say ""
+
+        # Print grid rows (up to 6 rows per month)
+        (0..5).each do |r|
+          slice.each do |m|
+            row = m[:rows][r]
+            if row
+              print row.join(" ") + "  "
+            else
+              print " " * 22
+            end
+          end
+          say ""
+        end
+        say ""
+      end
+    else
+      # Single month
+      m = get_month_data(target, dates)
+      print_month(m, target.year)
+    end
+  end
+
+  desc "flashback", "Show entries from this day in previous years"
+  method_option :verbose, aliases: "-v", type: :boolean, desc: "Show more info (-vv for IDs/updates)"
+  method_option :long, aliases: "-l", type: :boolean, desc: "Alias for -v"
+  method_option :exclude, aliases: "-x", type: :string, desc: "Exclude entries with these tags"
+  method_option :all, aliases: "-a", type: :boolean, desc: "Include hidden/excluded entries"
+  def flashback
+    verbosity = determine_verbosity
+    exclude_list = options[:exclude] ? options[:exclude].split(',').map(&:strip) : []
+    today = Date.today
+    
+    say "Flashbacks for #{today.strftime('%B %d')}:".bold.yellow
+    say ""
+
+    found_any = false
+    # Look back up to 20 years
+    (1..20).each do |n|
+      d = today << (n * 12)
+      s = d.to_time.to_i
+      range = [s, s + 86400 - 1]
+      
+      entries = fetch_entries(range: range, exclude: exclude_list, include_hidden: options[:all])
+      next if entries.empty?
+      
+      found_any = true
+      ago_str = n == 1 ? "1 Year Ago" : "#{n} Years Ago"
+      say "--- #{ago_str.bold} (#{d.strftime('%Y-%m-%d').cyan}) ---"
+      
+      max_tag_len = entries.map { |e| (e['tags'] || '').length }.max || 0
+      entries.each { |e| display_entry(e, verbosity, true, max_tag_len) }
+      say ""
+    end
+
+    say "No flashbacks found for #{today.strftime('%B %d')}." unless found_any
+  end
+
+  desc "bkup", "Backup the database"
+  def bkup
+    timestamp = Time.now.to_i
+    compressed = File.join(@data_dir, "logbook_#{timestamp}.sqlite3.gz")
+    temp_db_path = File.join(Dir.tmpdir, "lb_#{timestamp}.db")
+
+    begin
+      # 1. Native Online Backup API for hot-backup resilience
+      source_db = @db
+      dest_db = SQLite3::Database.new(temp_db_path)
+      
+      backup = SQLite3::Backup.new(dest_db, "main", source_db, "main")
+      backup.step(-1) # Copy all pages
+      backup.finish
+      dest_db.close
+
+      # 2. Stream to Gzip
+      File.open(temp_db_path, 'rb') do |src|
+        Zlib::GzipWriter.open(compressed) do |gz|
+          IO.copy_stream(src, gz)
+        end
+      end
+
+      # 3. Rotate old backups
+      backups = Dir.glob(File.join(@data_dir, 'logbook_*.sqlite3.gz')).sort_by { |f| File.mtime(f) }
+      if backups.size > @backup_keep
+        to_delete = backups[0...-@backup_keep]
+        to_delete.each { |f| File.delete(f) }
+        say "Removed #{to_delete.size} old backup(s)".yellow
+      end
+
+      say "Backup created: #{compressed.green}"
+    ensure
+      File.delete(temp_db_path) if File.exist?(temp_db_path)
+    end
+  rescue => e
+    say "Backup failed: #{e.message}".red
+  end
+
+  desc "test", "Run self-tests using a temporary database"
+  def test
+    Minitest.seed = srand % 0xFFFF
+    
+    reporter = GroupedReporter.new
+    reporter.start
+    
+    # Collect all Specs, sort them by name to keep groups together
+    suites = Minitest::Runnable.runnables.reject { |r| r == Minitest::Test || r == Minitest::Spec }
+    suites = suites.sort_by { |s| s.to_s }
+    
+    suites.each do |suite|
+      suite.runnable_methods.each do |method|
+        result = suite.new(method).run
+        reporter.record(result)
+      end
+    end
+    
+    reporter.report
+    exit 1 unless reporter.passed?
+  end
+
+
+  private
+
+  # Returns true if any tag in tag_list (array or comma-separated string) 
+  # matches any glob pattern in patterns array.
+  def tag_matches_any?(tag_list, patterns)
+    return false if patterns.empty?
+    tags = tag_list.is_a?(Array) ? tag_list : tag_list.to_s.split(',').map(&:strip)
+    tags.any? do |tag|
+      patterns.any? { |p| File.fnmatch?(p, tag, File::FNM_CASEFOLD) }
+    end
+  end
+
+  def auto_bkup_if_needed
+    return unless @backup_auto
+
+    backups = Dir.glob(File.join(@data_dir, 'logbook_*.sqlite3.gz'))
+    # parse epoch from filenames like: logbook_<epoch>.sqlite3.gz
+    latest_backup = backups.map do |f|
+      fn = File.basename(f)
+      if md = fn.match(/^logbook_(\d+)\.sqlite3\.gz$/)
+        [f, md[1].to_i]
+      end
+    end.compact.max_by { |_, epoch| epoch }
+
+    if latest_backup.nil? || (Time.now.to_i - latest_backup[1]) >= (@backup_auto_interval * 3600)
+      bkup
+    end
+  end
+
+  def delete_orphaned_entries
+    @db.execute("DELETE FROM entries WHERE NOT EXISTS (SELECT 1 FROM entry_tags WHERE entry_uuid = entries.uuid)")
+  end
+
+  def push_by_tag(joplin, parent_id, exclude_list = [])
+    tags = @db.execute("SELECT DISTINCT tag_name as name FROM entry_tags")
+    full_exclude = (exclude_list || []) + (@global_exclude || [])
+    
+    tags.each do |tag|
+      tag_name = tag['name']
+      next if tag_matches_any?(tag_name, full_exclude)
+
+      entries = fetch_entries(tag: tag_name, exclude: exclude_list)
+      next if entries.empty?
+
+      body = entries.map do |e|
+        lines = ["\# #{Time.at(e['created_at']).strftime('%Y-%m-%d %H:%M')} ^#{e['uuid']}^\n"]
+        lines << "```ruby\nupdated: #{Time.at(e['updated_at']).strftime('%Y-%m-%d %H:%M')}\n```" if e['updated_at']
+        lines << e['content']
+        lines.join("\n")
+      end.join("\n\n")
+
+      joplin.create_note(parent_id, tag_name, push_style_block + body)
+    end
+  end
+
+  def push_by_date(joplin, root_id, exclude_list = [])
+    entries = fetch_entries(exclude: exclude_list)
+    folders = {}
+    
+    entries.group_by { |e| Time.at(e['created_at']).strftime('%Y-%m-%d') }.each do |day_str, day_entries|
+      t = Time.parse(day_str)
+      year_str, month_str = t.strftime('%Y'), t.strftime('%b-%m')
+      
+      folders[year_str] ||= joplin.create_notebook(year_str, root_id)
+      month_path = "#{year_str}/#{month_str}"
+      folders[month_path] ||= joplin.create_notebook(month_str, folders[year_str])
+      
+      body = day_entries.map do |e|
+        lines = ["\# #{Time.at(e['created_at']).strftime('%H:%M')} ^#{e['uuid']}^\n", "```ruby"]
+        lines << "updated: #{Time.at(e['updated_at']).strftime('%Y-%m-%d %H:%M')}" if e['updated_at']
+        lines << "tags: #{e['tags'] || 'none'}\n```"
+        lines << e['content']
+        lines.join("\n")
+      end.join("\n\n")
+
+      joplin.create_note(folders[month_path], day_str, push_style_block + body)
+    end
+  end
+
+  def push_style_block
+    %Q|[toc]
+<style> h1 { font-size: 18px; font-family: monospace; } sup { font-size: small; } code { font-size: 10px}  </style> <br>
+\n\n
+|
+  end
+
+  def get_month_data(date, active_dates)
+    start_day = Date.new(date.year, date.month, 1).wday
+    days_in_month = Date.new(date.year, date.month, -1).day
+    
+    rows = []
+    current_row = ["  "] * start_day
+    
+    (1..days_in_month).each do |day|
+      curr = Date.new(date.year, date.month, day)
+      day_str = day.to_s.rjust(2)
+      
+      formatted_day = if active_dates.include?(curr.strftime('%Y-%m-%d'))
+                        day_str.bold.yellow
+                      else
+                        day_str.colorize(mode: :dim)
+                      end
+      current_row << formatted_day
+      
+      if current_row.size == 7
+        rows << current_row
+        current_row = []
+      end
+    end
+    current_row += ["  "] * (7 - current_row.size) unless current_row.empty?
+    rows << current_row unless current_row.empty?
+    
+    { title: date.strftime('%B'), rows: rows }
+  end
+
+  def print_month(m, year = nil)
+    say "\n      #{m[:title]} #{year}".bold.white
+    say "Su Mo Tu We Th Fr Sa".colorize(mode: :dim)
+    m[:rows].each { |row| say row.join(" ") }
+  end
+
+  def time_ago(time)
+    diff = Time.now - time
+    if diff < 60
+      "just now"
+    elsif diff < 3600
+      "#{(diff / 60).to_i} minutes ago"
+    elsif diff < 86400
+      "#{(diff / 3600).to_i} hours ago"
+    else
+      "#{(diff / 86400).to_i} days ago"
+    end
+  end
+
+  def apply_slice(entries, index_part)
+    if index_part.include?('..')
+      range = eval(index_part)
+      entries[range] || []
+    else
+      index = index_part.to_i
+      [entries[index]].compact
+    end
+  rescue => e
+    say "Error parsing index [#{index_part}]:".yellow + " #{e.message}"
+    []
+  end
+
+  def determine_verbosity
+    args = Thread.current[:lb_args] || ARGV
+    count = args.grep(/^-/).join.count('v')
+    count = 1 if count == 0 && (options[:verbose] || options[:long])
+    count
+  end
+
+  def load_config
+    config_home = ENV['XDG_CONFIG_HOME'] || File.join(ENV['HOME'], '.config')
+    data_home   = ENV['XDG_DATA_HOME']   || File.join(ENV['HOME'], '.local', 'share')
+
+    @config_dir  = File.join(config_home, PRG)
+    @config_file = File.join(@config_dir, 'config.yml')
+    default_data_dir = File.join(data_home, PRG)
+
+    default_config = {
+      "data_dir" => default_data_dir,
+      "push_format" => "date+tag",
+      "backup_keep" => 10,
+      "backup_auto" => true,
+      "backup_auto_interval" => 24,
+      "push_exclude" => [],
+      "global_exclude" => []
+    }
+
+    FileUtils.mkdir_p(@config_dir) unless Dir.exist?(@config_dir)
+    unless File.exist?(@config_file)
+      File.write(@config_file, "# LB Configuration\n" + default_config.to_yaml)
+    end
+
+    config = YAML.load_file(@config_file)
+    
+    # Auto-update config with missing defaults
+    missing_keys = default_config.keys - config.keys
+    if missing_keys.any?
+      missing_keys.each { |k| config[k] = default_config[k] }
+      File.write(@config_file, "# LB Configuration (Auto-Updated)\n" + config.to_yaml)
+    end
+
+    raw_path = ENV['LB_DATA_DIR'] || config["data_dir"]
+    @push_format = config["push_format"] || "tag"
+    @backup_keep = config["backup_keep"] || 10
+    @backup_auto = config["backup_auto"] || false
+    @backup_auto_interval = config["backup_auto_interval"] || 24
+
+    # push_exclude can be a YAML list or a comma-separated string in the config
+    raw_exclude = config["push_exclude"] || []
+    @push_exclude_list = case raw_exclude
+                         when String
+                           raw_exclude.split(',').map(&:strip).reject(&:empty?)
+                         when Array
+                           raw_exclude.map(&:to_s).map(&:strip).reject(&:empty?)
+                         else
+                           []
+                         end
+
+    # global_exclude
+    raw_global_exclude = config["global_exclude"] || []
+    @global_exclude = case raw_global_exclude
+                      when String
+                        raw_global_exclude.split(',').map(&:strip).reject(&:empty?)
+                      when Array
+                        raw_global_exclude.map(&:to_s).map(&:strip).reject(&:empty?)
+                      else
+                        []
+                      end
+
+    expanded_raw = raw_path.gsub(/\$([a-zA-Z_][a-zA-Z0-9_]*)|\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}/) do
+      ENV[$1 || $2] || ""
+    end
+
+    @data_dir = File.expand_path(expanded_raw)
+    @db_file = File.join(@data_dir, "logbook.sqlite3")
+  end
+
+  def init_storage
+    FileUtils.mkdir_p(@data_dir)
+    @db = SQLite3::Database.new(@db_file)
+    @db.results_as_hash = true
+    @db.execute("PRAGMA foreign_keys = ON")
+
+    @db.execute_batch <<-SQL
+      CREATE TABLE IF NOT EXISTS entries (
+        uuid TEXT PRIMARY KEY,
+        content TEXT,
+        created_at INTEGER,
+        updated_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS entry_tags (
+        entry_uuid TEXT,
+        tag_name TEXT,
+        PRIMARY KEY (entry_uuid, tag_name),
+        FOREIGN KEY (entry_uuid) REFERENCES entries(uuid) ON DELETE CASCADE
+      );
+    SQL
+  end
+
+  def list_all_tags(long = false, include_hidden = false, simple = false)
+    tags = @db.execute("SELECT tag_name as name, COUNT(*) as count FROM entry_tags GROUP BY tag_name")
+    if tags.empty?
+      say "Database is empty." unless simple
+    else
+      unless include_hidden
+        tags = tags.reject { |t| tag_matches_any?(t['name'], @global_exclude) }
+      end
+
+      if simple
+        # Add 'Tag' description for Fish to group/sort them first
+        puts tags.map { |t| "#{t['name']}\tTag" }.join("\n")
+      elsif long
+        max_len = tags.map { |t| t['name'].length }.max || 0
+        tags.each do |t|
+          say "#{t['name'].ljust(max_len).blue} #{t['count'].to_s.colorize(:mode => :dim)}"
+        end
+      else
+        puts tags.map { |t| t['name'] }.join("\n")
+      end
+    end
+  end
+
+  def list_all_uuids(include_hidden = false)
+    # Fetch entries with their tags
+    entries = fetch_entries(include_hidden: include_hidden)
+    entries.each do |e|
+      content = e['content'].gsub("\n", " ").strip[0..50]
+      tags = (e['tags'] || "").split(',')
+      tags_str = tags.any? ? " [#{tags.join(',')}]" : ""
+      # Add 'UUID' description for Fish to group/sort them after tags
+      puts "#{e['uuid']}\tUUID: #{content}#{tags_str}"
+    end
+  end
+
+  def list_target(target, verbosity, index_part = nil, exclude_list = [], include_hidden = false)
+    query = <<~SQL
+      SELECT e.*, group_concat(et2.tag_name) as tags 
+      FROM entries e 
+      JOIN entry_tags et1 ON e.uuid = et1.entry_uuid 
+      LEFT JOIN entry_tags et2 ON e.uuid = et2.entry_uuid 
+      WHERE et1.tag_name = ? 
+      GROUP BY e.uuid 
+      ORDER BY e.created_at
+    SQL
+    entries = @db.execute(query, [target])
+    
+    # Merge global exclude with per-command exclusion
+    full_exclude = (exclude_list || []) + (@global_exclude || [])
+
+    if entries.empty?
+      entry = @db.get_first_row("SELECT e.*, group_concat(et.tag_name) as tags FROM entries e LEFT JOIN entry_tags et ON e.uuid = et.entry_uuid WHERE e.uuid = ? GROUP BY e.uuid", [target])
+      if entry
+        # Check if UUID entry should be excluded
+        unless include_hidden
+          if tag_matches_any?(entry['tags'], full_exclude)
+            return say "Entry '#{target.cyan}' is excluded by current filters."
+          end
+        end
+        display_entry(entry, verbosity, verbosity > 1)
+      else
+        say "No entries found for '#{target.cyan}'."
+      end
+    else
+      # Apply glob-based exclusion in Ruby
+      unless include_hidden
+        # If a tag is explicitly requested, don't let it be excluded by itself
+        if target && target != 'log'
+          full_exclude = full_exclude.reject { |p| File.fnmatch?(p, target, File::FNM_CASEFOLD) }
+        end
+        entries = entries.reject { |e| tag_matches_any?(e['tags'], full_exclude) }
+      end
+      entries = apply_slice(entries, index_part) if index_part
+
+      if entries.empty?
+        msg = index_part ? "#{target}[#{index_part}]" : target
+        say "No entries found for '#{msg.cyan}' (filtered)."
+      else
+        say "Entries for tag '#{target.blue}':" if verbosity > 0 && index_part.nil?
+        max_tag_len = entries.map { |e| (e['tags'] || '').length }.max || 0
+        entries.each { |e| display_entry(e, verbosity, verbosity > 1, max_tag_len) }
+      end
+    end
+  end
+
+  def fetch_entries(tag: nil, query: nil, index_part: nil, date_filter: nil, date_format: '%Y-%m-%d', exclude: [], range: nil, include_hidden: false)
+    base_query = "SELECT e.*, group_concat(et.tag_name) as tags FROM entries e LEFT JOIN entry_tags et ON e.uuid = et.entry_uuid"
+    params = []
+    where_clauses = []
+
+    if tag
+      where_clauses << "e.uuid IN (SELECT entry_uuid FROM entry_tags WHERE tag_name = ?)"
+      params << tag
+    end
+
+    if query
+      where_clauses << "e.content LIKE ?"
+      params << "%#{query}%"
+    end
+
+    if range
+      where_clauses << "e.created_at >= ? AND e.created_at <= ?"
+      params += range
+    elsif date_filter
+      where_clauses << "strftime('#{date_format}', e.created_at, 'unixepoch', 'localtime') = ?"
+      params << date_filter
+    end
+
+    sql = base_query
+    sql += " WHERE #{where_clauses.join(' AND ')}" unless where_clauses.empty?
+    sql += " GROUP BY e.uuid ORDER BY e.created_at"
+    
+    entries = @db.execute(sql, params)
+    
+    # Merge global exclude with per-command exclusion
+    unless include_hidden
+      full_exclude = (exclude || []) + (@global_exclude || [])
+      # If a tag is explicitly requested, don't let it be excluded by itself
+      if tag
+        full_exclude = full_exclude.reject { |p| File.fnmatch?(p, tag, File::FNM_CASEFOLD) }
+      end
+      entries = entries.reject { |e| tag_matches_any?(e['tags'], full_exclude) }
+    end
+    index_part ? apply_slice(entries, index_part) : entries
+  end
+
+  def list_chronological(verbosity, index_part = nil, date_filter = nil, date_format = '%Y-%m-%d', exclude = [], range: nil, include_hidden: false)
+    entries = fetch_entries(index_part: index_part, date_filter: date_filter, date_format: date_format, exclude: exclude, range: range, include_hidden: include_hidden)
+
+    if entries.empty?
+      say "No entries found."
+    else
+      max_tag_len = entries.map { |e| (e['tags'] || '').length }.max || 0
+      entries.each do |e|
+        ts = Time.at(e['created_at'])
+        updated_indicator = e['updated_at'] ? "*" : " "
+        tags_str = (e['tags'] || '').ljust(max_tag_len)
+
+        if verbosity == 0
+          say "#{ts.strftime('%Y-%m-%d %H:%M').colorize(:mode => :dim)}#{updated_indicator} #{e['content']}"
+        else
+          display_entry(e, verbosity, verbosity > 1, max_tag_len)
+        end
+      end
+    end
+  end
+
+  def display_entry(e, verbosity, show_tags, max_tag_len = 0, highlight: nil)
+    content = e['content']
+    if highlight && !highlight.empty?
+      content = content.gsub(/(#{Regexp.escape(highlight)})/i) { |m| m.red.on_yellow.bold }
+    end
+
+    ts = Time.at(e['created_at'])
+    id_str = "[#{e['uuid'].green}] "
+    
+    case verbosity
+    when 0
+      say content
+    when 1
+      ts_str = "#{ts.strftime('%Y-%m-%d %H:%M').colorize(:mode => :dim)} "
+      tag_val = e['tags'] || e['tag']
+      tag_part = show_tags ? "#{tag_val.to_s.blue.ljust(max_tag_len)}  " : ""
+      say "#{id_str}#{ts_str}#{tag_part}#{content}"
+    else # 2+ (Very Verbose)
+      ts_str = "#{ts.to_s.colorize(:mode => :dim)}"
+      upd_str = e['updated_at'] ? " (upd: #{Time.at(e['updated_at']).to_s.colorize(:mode => :dim)})" : ""
+      tag_part = show_tags ? " (#{ (e['tags'] || e['tag']).to_s.blue })" : ""
+      say "#{id_str}#{ts_str}#{upd_str}#{tag_part}: #{content}"
+    end
+  end
+
+  def edit_single_entry(entry)
+    temp = Tempfile.new(['db_edit', '.txt'])
+    begin
+      temp.write(entry['content'])
+      temp.close
+      editor = ENV['EDITOR'] || 'vi'
+      system("#{editor} #{temp.path}")
+
+      new_content = File.read(temp.path).strip
+
+      if new_content != entry['content']
+        @db.execute("UPDATE entries SET content = ?, updated_at = ? WHERE uuid = ?",
+                    [new_content, Time.now.to_i, entry['uuid']])
+        say "Updated entry '#{entry['uuid'].green}'."
+        auto_bkup_if_needed
+      else
+        say "No changes made."
+      end
+    ensure
+      temp.unlink
+    end
+  end
+
+  def perform_yaml_edit(initial_data, success_msg)
+    temp = Tempfile.new(['lb_edit', '.yml'])
+    begin
+      temp.write(initial_data.to_yaml)
+      temp.close
+      editor = ENV['EDITOR'] || 'vi'
+      system("#{editor} #{temp.path}")
+
+      begin
+        new_data = YAML.load_file(temp.path)
+        # Handle single entry vs array from YAML
+        new_data = [new_data] unless new_data.is_a?(Array)
+      rescue Psych::SyntaxError => e
+        say "Error parsing YAML:".yellow + " #{e.message}", :red
+        return
+      end
+      
+      return say "No changes made." if new_data == initial_data
+
+      apply_yaml_changes(initial_data, new_data)
+      say success_msg
+    ensure
+      temp.unlink
+    end
+  end
+
+  # Apply changes described by new_data to the database using the shape of
+  # initial_data. Extracted so tests can call it without launching an editor.
+  def apply_yaml_changes(initial_data, new_data)
+    @db.transaction do
+      new_data.each do |new_e|
+        old_e = initial_data.find { |o| o['id'] == new_e['id'] }
+        if old_e
+          # Update content and timestamps if changed
+          updates = []
+          params = []
+          
+          if new_e['content'] != old_e['content']
+            updates << "content = ?"
+            params << new_e['content']
+            updates << "updated_at = ?"
+            params << Time.now.to_i
+          end
+
+          if new_e['created_at'] != old_e['created_at']
+            updates << "created_at = ?"
+            params << Time.parse(new_e['created_at']).to_i
+          end
+
+          # Allow manual override of updated_at if it's explicitly changed in YAML
+          if new_e['updated_at'] && new_e['updated_at'] != old_e['updated_at']
+            updates << "updated_at = ?"
+            params << Time.parse(new_e['updated_at']).to_i
+          end
+
+          if updates.any?
+            query = "UPDATE entries SET #{updates.join(', ')} WHERE uuid = ?"
+            params << new_e['id']
+            @db.execute(query, params)
+          end
+
+          # Sync tags
+          new_tags = new_e['tags'] || []
+          old_tags = old_e['tags'] || []
+
+          (new_tags - old_tags).each { |t| @db.execute("INSERT OR IGNORE INTO entry_tags (entry_uuid, tag_name) VALUES (?, ?)", [new_e['id'], t]) }
+          (old_tags - new_tags).each { |t| @db.execute("DELETE FROM entry_tags WHERE entry_uuid = ? AND tag_name = ?", [new_e['id'], t]) }
+        end
+      end
+
+      # Remove deleted entries
+      new_ids = new_data.map { |n| n['id'] }
+      initial_data.each do |old_e|
+        unless new_ids.include?(old_e['id'])
+          @db.execute("DELETE FROM entries WHERE uuid = ?", [old_e['id']])
+        end
+      end
+      delete_orphaned_entries
+    end
+    auto_bkup_if_needed
+  end
+
+  # Prepare YAML edit data for either a single entry UUID or a tag name.
+  # Returns [data_array, success_message] or nil if the target was not found.
+  def prepare_yaml_edit_data_for_target(target)
+    entry = @db.get_first_row("SELECT * FROM entries WHERE uuid = ?", [target])
+    if entry
+      tags_row = @db.get_first_row("SELECT group_concat(tag_name) as tags FROM entry_tags WHERE entry_uuid = ?", [entry['uuid']])
+      tags = (tags_row && tags_row['tags']) ? tags_row['tags'].split(',') : []
+      h = {
+        'id' => entry['uuid'],
+        'tags' => tags,
+        'content' => entry['content'],
+        'created_at' => Time.at(entry['created_at']).to_s
+      }
+      h['updated_at'] = Time.at(entry['updated_at']).to_s if entry['updated_at']
+      data = [h]
+      return [data, "Updated entry '#{entry['uuid'].green}' (with tags)."]
+    end
+
+    is_tag = @db.get_first_value("SELECT 1 FROM entry_tags WHERE tag_name = ?", [target])
+    if is_tag
+      entries = @db.execute("SELECT e.*, group_concat(et.tag_name) as tags FROM entries e JOIN entry_tags et ON e.uuid = et.entry_uuid WHERE e.uuid IN (SELECT entry_uuid FROM entry_tags WHERE tag_name = ?) GROUP BY e.uuid ORDER BY e.created_at", [target])
+      stack_data = entries.map do |e|
+        h = {
+          'id' => e['uuid'],
+          'content' => e['content'],
+          'tags' => (e['tags'] || '').split(','),
+          'created_at' => Time.at(e['created_at']).to_s
+        }
+        h['updated_at'] = Time.at(e['updated_at']).to_s if e['updated_at']
+        h
+      end
+      return [stack_data, "Updated stack '#{target.blue}'."]
+    end
+
+    nil
+  end
+
+  def edit_tag_stack(tag)
+    result = prepare_yaml_edit_data_for_target(tag)
+    if result
+      data, msg = result
+      perform_yaml_edit(data, msg)
+    else
+      say "Tag '#{tag.cyan}' not found."
+    end
+  end
+
+  def edit_in_tempfile
+    temp = Tempfile.new(['db_add', '.txt'])
+    begin
+      editor = ENV['EDITOR'] || 'vi'
+      system("#{editor} #{temp.path}")
+      File.read(temp.path).strip
+    ensure
+      temp.unlink
+    end
+  end
+end
+
+class JoplinClient
+  def initialize
+    @token = get_token
+    raise "Joplin API token not found!".yellow unless @token
+    @uri = URI("http://localhost:41184")
+  end
+
+  def get_token
+    path = File.join(ENV["HOME"], ".config", "joplin-desktop", "settings.json")
+    return nil unless File.exist?(path)
+    JSON.parse(File.read(path))["api.token"]
+  rescue
+    nil
+  end
+
+  def create_notebook(title, parent_id = nil)
+    uri = URI("http://localhost:41184/folders?token=#{@token}")
+    req = Net::HTTP::Post.new(uri)
+    data = { title: title }
+    data[:parent_id] = parent_id if parent_id
+    req.body = data.to_json
+    req["Content-Type"] = "application/json"
+    res = Net::HTTP.start(uri.hostname, uri.port) { |http| http.request(req) }
+
+    raise "Joplin API Error (create notebook): #{res.code} #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+
+    JSON.parse(res.body)["id"]
+  end
+
+  def create_note(notebook_id, title, body)
+    uri = URI("http://localhost:41184/notes?token=#{@token}")
+    req = Net::HTTP::Post.new(uri)
+    req.body = { title: title, body: body, parent_id: notebook_id }.to_json
+    req["Content-Type"] = "application/json"
+    res = Net::HTTP.start(uri.hostname, uri.port) { |http| http.request(req) }
+
+    raise "Joplin API Error (create note): #{res.code} #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+  end
+end
+
+CLI.start(ARGV)
